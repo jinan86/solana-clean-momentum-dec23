@@ -55,7 +55,7 @@ PROBE_FROM_SEQ = 48
 history = {}  # symbol -> [close, ...] in arrival order
 filled_trades = 0
 next_rebalance = None
-pending_buys = False
+pending_target = None
 
 
 def score(closes):
@@ -96,7 +96,7 @@ def target_weights(state):
     return target
 
 
-def rebalance_orders(state):
+def rebalance_orders(state, stored_target=None):
     """Sells first (whole positions leaving or shrinking), then buys.
 
     A sell's proceeds never fund a buy in the same reply, so buys are
@@ -104,7 +104,7 @@ def rebalance_orders(state):
     rotates out is bought at the next rebalance once the proceeds have
     landed, unless cash already covers it.
     """
-    target = target_weights(state)
+    target = stored_target if stored_target is not None else target_weights(state)
     orders = []
     cash = state.cash
     min_notional = int(state.hello["fees"]["min_notional_quote_units"])
@@ -117,7 +117,7 @@ def rebalance_orders(state):
         if want_bps == 0:
             orders.append({"side": "sell", "symbol": symbol, "qty": holding.qty,
                            "max_slippage_bps": MAX_SLIPPAGE_BPS})
-        elif held_value > want_value * 11 // 10 and held_value - want_value >= min_notional:
+        elif held_value > want_value * 21 // 20 and held_value - want_value >= min_notional:
             excess_qty = holding.qty * (held_value - want_value) // held_value
             if excess_qty > 0:
                 orders.append({"side": "sell", "symbol": symbol, "qty": excess_qty,
@@ -131,7 +131,7 @@ def rebalance_orders(state):
         held = state.positions.get(symbol)
         held_value = state.value(symbol, held.qty) if held else 0
         deficit = want_value - held_value
-        if held and deficit < want_value // 5:
+        if held and deficit < want_value // 20:
             continue  # close enough; do not churn fees for a top-up
         spend = min(deficit, cash, state.weight_room(symbol))
         if spend >= min_notional:
@@ -153,7 +153,7 @@ def stop_loss_orders(state):
 
 
 def on_batch(state, batch):
-    global filled_trades, next_rebalance, pending_buys
+    global filled_trades, next_rebalance, pending_target
     for bar in batch["bars"]:
         history.setdefault(bar["symbol"], []).append(int(bar["c"]))
     filled_trades += sum(1 for fill in batch["fills"] if fill["status"] == "filled")
@@ -161,16 +161,18 @@ def on_batch(state, batch):
         next_rebalance = max(state.warmup_bars, OBSERVE_BARS)
     if state.warming_up:
         return []
-    if pending_buys:
+    if pending_target is not None:
         # The rebalance bar's sells have filled at this bar's open, so
-        # their proceeds are cash now: buy the names rotating in.
-        pending_buys = False
-        return rebalance_orders(state)
+        # their proceeds are cash now: buy the names rotating in, at
+        # the target decided on the rebalance bar (not recomputed).
+        target, pending_target = pending_target, None
+        return rebalance_orders(state, stored_target=target)
     if state.seq >= next_rebalance:
         next_rebalance = state.seq + REBALANCE_EVERY
-        orders = rebalance_orders(state)
+        target = target_weights(state)
+        orders = rebalance_orders(state, stored_target=target)
         if any(order["side"] == "sell" for order in orders):
-            pending_buys = True
+            pending_target = target
         return orders
     return stop_loss_orders(state)
 
